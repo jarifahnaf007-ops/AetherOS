@@ -1,0 +1,732 @@
+name: Build GalacticOS 1.3.1 ISO
+
+# Pipeline: pre-fetch assets -> build (+ in-image verification) -> smoke-test (QEMU boot) -> release (tags only).
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+    paths-ignore:
+      - '**.md'
+
+permissions: {}
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VERSION: "1.3.1"
+  RELEASEVER: "44"
+  MAX_PACKAGES: "2000"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Tag must match VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          [ "${GITHUB_REF_NAME}" = "v${VERSION}" ] || {
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match VERSION v${VERSION}"; exit 1; }
+
+      - name: Free disk space on runner
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Install Pillow
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-pil
+
+      - name: Pre-fetch and build external assets on host (offline chroot safe)
+        run: |
+          set -euo pipefail
+          mkdir -p host-assets/grub-theme
+
+          # 1. Fetch Flathub repo definition on host (chroot has no DNS)
+          curl -fsSL https://dl.flathub.org/repo/flathub.flatpakrepo -o host-assets/flathub.flatpakrepo
+
+          # 2. Clone and build Krohnkite KWin script on host with full tags
+          git clone https://github.com/anametologin/krohnkite.git /tmp/krohnkite
+          cd /tmp/krohnkite
+          export NPM_CONFIG_IGNORE_SCRIPTS=true
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          make package
+          cp krohnkite*.kwinscript "$GITHUB_WORKSPACE/host-assets/krohnkite.kwinscript"
+          cd "$GITHUB_WORKSPACE"
+          rm -rf /tmp/krohnkite
+
+          # 3. Render CachyOS-inspired GRUB theme PNGs and configs on host
+          python3 - << 'PYGRUB'
+          from PIL import Image, ImageDraw
+          import os
+
+          ver = os.environ.get("VERSION", "1.3.1")
+          spaced = " ".join(ver)
+          outdir = "host-assets/grub-theme"
+
+          themes = {
+              "morning": ((24, 14, 48), (190, 88, 130), "#ff9e7d"),
+              "day":     ((10, 22, 54), (18, 130, 175), "#38bdf8"),
+              "night":   ((11, 9, 28),  (88, 28, 135),  "#c084fc"),
+          }
+
+          for name, (c1, c2, accent) in themes.items():
+              w, h = 1920, 1080
+              img = Image.new("RGB", (w, h))
+              draw = ImageDraw.Draw(img)
+              for y in range(h):
+                  t = y / h
+                  r = int(c1[0] * (1 - t) + c2[0] * t)
+                  g = int(c1[1] * (1 - t) + c2[1] * t)
+                  b = int(c1[2] * (1 - t) + c2[2] * t)
+                  draw.line([(0, y), (w, y)], fill=(r, g, b))
+              cx, cy = w // 2, int(h * 0.24)
+              for rad in range(78, 66, -1):
+                  draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], outline=accent, width=2)
+              img.save(f"{outdir}/bg-{name}.png")
+
+              txt = f"""title-text: ""
+          desktop-image: "bg-{name}.png"
+          desktop-color: "#0b091c"
+          + boot_menu {{
+            left = 30%
+            top = 38%
+            width = 40%
+            height = 42%
+            item_color = "#cbd5e1"
+            selected_item_color = "#ffffff"
+            item_height = 42
+            item_padding = 14
+            item_spacing = 8
+          }}
+          + label {{
+            top = 31%
+            left = 0
+            width = 100%
+            align = "center"
+            text = "G A L A C T I C   O S   {spaced}"
+            color = "{accent}"
+          }}
+          + progress_bar {{
+            id = "__timeout__"
+            left = 35%
+            top = 84%
+            width = 30%
+            height = 6
+            fg_color = "{accent}"
+            bg_color = "#1e293b"
+          }}
+          """
+              with open(f"{outdir}/theme-{name}.txt", "w", encoding="utf-8") as f:
+                  f.write(txt)
+
+          os.symlink("theme-night.txt", f"{outdir}/theme.txt")
+          PYGRUB
+
+      - name: Write build scripts
+        run: |
+          set -euo pipefail
+          mkdir -p ci
+
+          # ---- kickstart rewriter (strips old %post from galacticos.ks!) ----
+          cat > ci/make_ks.py << 'PYKS'
+          import re
+          import sys
+
+          src, dst = sys.argv[1], sys.argv[2]
+          raw_lines = open(src, encoding="utf-8").read().splitlines()
+
+          # Remove ALL original %post blocks from galacticos.ks so old offline-failing
+          # git clone / curl / flatpak commands from galacticos.ks never run!
+          lines = []
+          in_old_post = False
+          for l in raw_lines:
+              if l.startswith("%post"):
+                  in_old_post = True
+                  continue
+              if in_old_post:
+                  if l.strip() == "%end":
+                      in_old_post = False
+                  continue
+              lines.append(l)
+
+          DROP = re.compile(r"^\s*(url|repo|selinux|firewall|rootpw)\s")
+          lines = [l for l in lines if not DROP.match(l)]
+
+          ADD = """
+          bash
+          coreutils
+          util-linux
+          findutils
+          grep
+          sed
+          gawk
+          systemd
+          systemd-udev
+          dracut
+          dracut-live
+          livesys-scripts
+          kernel
+          kernel-modules
+          syslinux
+          grub2-efi-x64
+          grub2-efi-x64-cdboot
+          grub2-pc
+          shim-x64
+          efibootmgr
+          sddm
+          plasma-desktop
+          kwin
+          konsole
+          kdeplasma-addons
+          qt6-qtquick3d
+          kf6-kpackage
+          polkit
+          flatpak
+          plasma-discover-flatpak
+          NetworkManager
+          firewalld
+          selinux-policy-targeted
+          zram-generator-defaults
+          systemd-oomd-defaults
+          spice-vdagent
+          qemu-guest-agent
+          fastfetch
+          python3-tkinter
+          dnf5
+          """.split()
+
+          EXCLUDE = """
+          libreoffice*
+          akonadi*
+          kdepim*
+          kmail
+          kontact
+          korganizer
+          kaddressbook
+          akregator
+          kmahjongg
+          kmines
+          kpat
+          kolourpaint
+          kget
+          krdc
+          krfb
+          k3b
+          elisa-player
+          dragon
+          kamoso
+          """.split()
+
+          out = ["selinux --enforcing", "firewall --enabled", "rootpw --lock"]
+          in_pkg = False
+          seen = False
+          for l in lines:
+              if l.startswith("%packages") and not in_pkg:
+                  in_pkg = seen = True
+                  out.append("%packages --excludedocs --nocore")
+                  out.extend(ADD)
+                  continue
+              if in_pkg and l.strip() == "%end":
+                  out.extend("-" + p for p in EXCLUDE)
+                  out.append(l)
+                  in_pkg = False
+                  continue
+              out.append(l)
+
+          if not seen:
+              sys.exit("galacticos.ks has no %packages section")
+
+          open(dst, "w", encoding="utf-8").write("\n".join(out) + "\n")
+          PYKS
+
+          # ---- %post section (100% offline-safe using pre-built host-assets) ----
+          cat > ci/post.ks << 'POSTKS'
+
+          %post --nochroot --erroronfail
+          mkdir -p "$INSTALL_ROOT/tmp/galactic-assets"
+          cp -a host-assets/. "$INSTALL_ROOT/tmp/galactic-assets/"
+          %end
+
+          %post --erroronfail
+          export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          set -euo pipefail
+          VER="@VERSION@"
+
+          # 1. Branding
+          rm -f /etc/os-release
+          cp /usr/lib/os-release /etc/os-release
+          sed -i "s|^PRETTY_NAME=.*|PRETTY_NAME=\"GalacticOS ${VER} (Nebula Pro, Fedora Linux @RELEASEVER@ base)\"|" /etc/os-release
+          grep -q '^PRETTY_NAME="GalacticOS' /etc/os-release
+          echo "GalacticOS ${VER} (Nebula Pro)" > /etc/galactic-release
+
+          # 2. galacticfetch (interactive shells only)
+          cat << 'FETCH' > /usr/local/bin/galacticfetch
+          #!/bin/bash
+          echo -e "\e[35m        . - ~ ~ ~ ~ ~ - .\e[0m"
+          echo -e "\e[36m     . '    .-''''''-.    ' .\e[0m   \e[1;35m$(cat /etc/galactic-release 2>/dev/null)\e[0m"
+          echo -e "\e[35m   /      .'   ____   '.      \\\e[0m  ----------------------------"
+          echo -e "\e[36m ==(======(    /        )======)==\e[0m \e[1;36mKernel:\e[0m $(uname -r)"
+          echo -e "\e[35m   \\      '.  \\____|  .'      /\e[0m  \e[1;36mWM:\e[0m     KWin (Floating + Krohnkite Tile)"
+          echo -e "\e[36m     ' .    '-......-'    . '\e[0m   \e[1;36m3D:\e[0m     4-Desktop 3D Cube (Meta+C)"
+          echo -e "\e[35m        ' - . _ _ _ . - '\e[0m        \e[1;36mRAM:\e[0m    $(free -h | awk '/Mem:/ {print $3 "/" $2}')"
+          FETCH
+          chmod 755 /usr/local/bin/galacticfetch
+          printf '%s\n' '[[ $- == *i* && -t 1 ]] && galacticfetch' >> /etc/skel/.bashrc
+
+          # 3. Flathub backend (from local pre-fetched file, zero network needed)
+          flatpak remote-add --system --if-not-exists --no-gpg-verify flathub /tmp/galactic-assets/flathub.flatpakrepo || true
+          mkdir -p /etc/flatpak/remotes.d
+          cp /tmp/galactic-assets/flathub.flatpakrepo /etc/flatpak/remotes.d/flathub.flatpakrepo
+
+          # 4. Security + services
+          sed -i 's/^SELINUX=.*/SELINUX=enforcing/; s/^SELINUXTYPE=.*/SELINUXTYPE=targeted/' /etc/selinux/config
+          grep -q '^SELINUX=enforcing' /etc/selinux/config
+          firewall-offline-cmd --set-default-zone=public
+          systemctl enable NetworkManager firewalld sddm
+          systemctl set-default graphical.target
+          systemctl disable NetworkManager-wait-online.service || true
+
+          # 5. Boot/memory tuning (4 GB-friendly)
+          cat << 'SYSCTL' > /etc/sysctl.d/99-galactic.conf
+          vm.swappiness = 180
+          vm.page-cluster = 0
+          SYSCTL
+          mkdir -p /etc/systemd/system.conf.d
+          printf '[Manager]\nDefaultTimeoutStopSec=15s\n' > /etc/systemd/system.conf.d/10-galactic.conf
+
+          # 6. KWin defaults: 4 desktops, blur, Cube
+          mkdir -p /etc/skel/.config
+          cat << 'KWIN' > /etc/skel/.config/kwinrc
+          [Desktops]
+          Number=4
+          Rows=1
+
+          [Plugins]
+          blurEnabled=true
+          cubeEnabled=true
+          krohnkiteEnabled=false
+
+          [Effect-cube]
+          BackgroundColor=11,13,26
+          BorderActivate=9
+          Caps=false
+          Cylinder=true
+          Opacity=85
+          Reflection=true
+          ZPosition=350
+          KWIN
+
+          # 7. Install pre-built Krohnkite KWin script offline
+          kpackagetool6 -t KWin/Script -i /tmp/galactic-assets/krohnkite.kwinscript --global
+          test -f /usr/share/kwin/scripts/krohnkite/metadata.json
+
+          # 8. Install pre-rendered GRUB theme assets
+          mkdir -p /usr/share/galacticos/grub-theme
+          cp -a /tmp/galactic-assets/grub-theme/. /usr/share/galacticos/grub-theme/
+          rm -rf /tmp/galactic-assets
+
+          cat << 'G09' > /etc/grub.d/09_galactic_theme
+          #!/bin/sh
+          set -e
+          SRC=/usr/share/galacticos/grub-theme
+          DST=/boot/grub2/themes/galactic-grub
+          if [ -d "$SRC" ]; then
+            mkdir -p "$DST"
+            cp -a "$SRC"/. "$DST"/
+          fi
+          cat << 'GTHEME'
+          insmod all_video
+          insmod gfxterm
+          insmod png
+          set gfxmode=auto
+          terminal_output gfxterm
+          if [ -f ${prefix}/themes/galactic-grub/theme.txt ]; then
+            set theme=${prefix}/themes/galactic-grub/theme.txt
+          fi
+          GTHEME
+          G09
+          chmod 755 /etc/grub.d/09_galactic_theme
+
+          cat << 'GRUBUPD' > /usr/local/bin/galactic-grub-sync
+          #!/bin/bash
+          D=/boot/grub2/themes/galactic-grub
+          [ -d "$D" ] || exit 0
+          H=$((10#$(date +%H)))
+          if   [ "$H" -ge 6 ]  && [ "$H" -lt 12 ]; then MODE=morning
+          elif [ "$H" -ge 12 ] && [ "$H" -lt 18 ]; then MODE=day
+          else MODE=night; fi
+          ln -sfn "theme-$MODE.txt" "$D/theme.txt"
+          GRUBUPD
+          chmod 755 /usr/local/bin/galactic-grub-sync
+
+          cat << 'SVC' > /etc/systemd/system/galactic-grub-sync.service
+          [Unit]
+          Description=Sync GalacticOS GRUB gradient with time of day
+          ConditionPathIsDirectory=/boot/grub2/themes/galactic-grub
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/bin/galactic-grub-sync
+          NoNewPrivileges=yes
+          ProtectSystem=strict
+          ReadWritePaths=/boot/grub2/themes/galactic-grub
+          ProtectHome=yes
+          PrivateTmp=yes
+          PrivateNetwork=yes
+          SVC
+
+          cat << 'TMR' > /etc/systemd/system/galactic-grub-sync.timer
+          [Unit]
+          Description=Refresh GalacticOS GRUB gradient
+
+          [Timer]
+          OnBootSec=1min
+          OnCalendar=*-*-* 06,12,18:00:00
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+          TMR
+          systemctl enable galactic-grub-sync.timer
+
+          # 9. Galactic Studio GUI
+          cat << 'STUDIO' > /usr/local/bin/galactic-studio
+          #!/usr/bin/env python3
+          import re
+          import subprocess
+          import tkinter as tk
+          from tkinter import ttk, messagebox
+
+          KWIN_RELOAD = ["busctl", "--user", "call", "org.kde.KWin", "/KWin",
+                         "org.kde.KWin", "reconfigure"]
+
+          def plugin(key, value):
+              return ["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins",
+                      "--key", key, value]
+
+          def run_all(commands):
+              for cmd in commands:
+                  try:
+                      r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                  except (OSError, subprocess.TimeoutExpired) as e:
+                      return False, str(e)
+                  if r.returncode != 0:
+                      return False, (r.stderr or r.stdout).strip() or f"{cmd[0]} failed"
+              return True, ""
+
+          def apply(title, ok_msg, commands, quiet=False):
+              ok, err = run_all(commands)
+              if not ok:
+                  messagebox.showerror(title, f"Failed: {err}")
+              elif not quiet:
+                  messagebox.showinfo(title, ok_msg)
+
+          def launch_cube():
+              names = []
+              try:
+                  r = subprocess.run(
+                      ["busctl", "--user", "call", "org.kde.kglobalaccel", "/component/kwin",
+                       "org.kde.kglobalaccel.Component", "shortcutNames"],
+                      capture_output=True, text=True, timeout=20)
+                  names = re.findall(r'"([^"]+)"', r.stdout)
+              except (OSError, subprocess.TimeoutExpired):
+                  pass
+              action = next((n for n in names if "cube" in n.lower()), "Cube")
+              apply("3D Cube", "", [["busctl", "--user", "call", "org.kde.kglobalaccel",
+                                     "/component/kwin", "org.kde.kglobalaccel.Component",
+                                     "invokeShortcut", "s", action]], quiet=True)
+
+          def install_flatpak(app_id):
+              script = ('flatpak remote-add --user --if-not-exists flathub '
+                        'https://dl.flathub.org/repo/flathub.flatpakrepo && '
+                        'flatpak install --user -y flathub "$1"; '
+                        'echo; echo "Done. Press Enter to close."; read -r _')
+              subprocess.Popen(["konsole", "-e", "bash", "-c", script, "galactic-install", app_id])
+
+          root = tk.Tk()
+          root.title("Galactic Studio @VERSION@ — Nebula Control Center")
+          root.geometry("620x460")
+          root.configure(bg="#0d1021")
+
+          style = ttk.Style()
+          style.theme_use("clam")
+          style.configure("TNotebook", background="#0d1021", borderwidth=0)
+          style.configure("TNotebook.Tab", background="#181d3a", foreground="#e0e6ff", padding=[12, 6])
+          style.map("TNotebook.Tab", background=[("selected", "#6d28d9")])
+
+          nb = ttk.Notebook(root)
+          nb.pack(fill="both", expand=True, padx=12, pady=12)
+
+          def button(parent, text, bg, command, pady=8, fg="white"):
+              tk.Button(parent, text=text, width=36, bg=bg, fg=fg, relief="flat",
+                        pady=pady, command=command).pack(pady=5)
+
+          t_wm = tk.Frame(nb, bg="#12162e")
+          nb.add(t_wm, text="WM & 3D Cube")
+          tk.Label(t_wm, text="Window Management Mode", font=("Sans", 13, "bold"),
+                   fg="#c084fc", bg="#12162e").pack(pady=(16, 6))
+          button(t_wm, "Normal Floating WM (Classic)", "#2563eb",
+                 lambda: apply("WM Updated", "Switched to Normal Floating Window Manager!",
+                               [plugin("krohnkiteEnabled", "false"), KWIN_RELOAD]))
+          button(t_wm, "Hyprland-Style Auto-Tiling WM (Krohnkite)", "#7c3aed",
+                 lambda: apply("WM Updated", "Switched to Dynamic Auto-Tiling WM!",
+                               [plugin("krohnkiteEnabled", "true"), KWIN_RELOAD]))
+          tk.Label(t_wm, text="3D Virtual Desktop Cube (4 Workspaces)", font=("Sans", 13, "bold"),
+                   fg="#38bdf8", bg="#12162e").pack(pady=(18, 6))
+          button(t_wm, "Launch 3D Desktop Cube (Meta+C)", "#0891b2", launch_cube)
+
+          t_perf = tk.Frame(nb, bg="#12162e")
+          nb.add(t_perf, text="Glass & 4GB RAM")
+          tk.Label(t_perf, text="Compositor & Memory Presets", font=("Sans", 13, "bold"),
+                   fg="#c084fc", bg="#12162e").pack(pady=(14, 6))
+          button(t_perf, "Cosmic Frosted Glass (Default)", "#7c3aed",
+                 lambda: apply("Glass", "Frosted glass enabled.",
+                               [plugin("blurEnabled", "true"), KWIN_RELOAD]), pady=7)
+          button(t_perf, "Max FPS / Zero-Blur Mode (4GB Boost)", "#059669",
+                 lambda: apply("Glass", "Blur disabled for max FPS.",
+                               [plugin("blurEnabled", "false"), KWIN_RELOAD]), pady=7)
+          button(t_perf, "Sync GRUB Time-of-Day Gradient Now", "#4f46e5",
+                 lambda: apply("GRUB Synced", "Bootloader gradient updated for the current time of day.",
+                               [["pkexec", "/usr/local/bin/galactic-grub-sync"]]), pady=7)
+
+          t_apps = tk.Frame(nb, bg="#12162e")
+          nb.add(t_apps, text="App & Gaming Hub")
+          tk.Label(t_apps, text="One-Click Flatpak & Gaming Installer", font=("Sans", 13, "bold"),
+                   fg="#38bdf8", bg="#12162e").pack(pady=(12, 8))
+          apps = [
+              ("Brave Browser", "com.brave.Browser"),
+              ("Discord", "com.discordapp.Discord"),
+              ("Steam Gaming", "com.valvesoftware.Steam"),
+              ("OBS Studio", "com.obsproject.Studio"),
+              ("VLC Media Player", "org.videolan.VLC"),
+              ("VS Code", "com.visualstudio.code"),
+          ]
+          for label, app_id in apps:
+              tk.Button(t_apps, text=f"Install {label}", width=36, bg="#1e293b", fg="#f8fafc",
+                        relief="flat", pady=5,
+                        command=lambda a=app_id: install_flatpak(a)).pack(pady=3)
+
+          root.mainloop()
+          STUDIO
+          chmod 755 /usr/local/bin/galactic-studio
+
+          # 10. Rebuild initramfs cleanly with PATH set so dracut-install succeeds
+          KVER=$(ls /lib/modules | head -n1)
+          dracut --force --kver "$KVER"
+          %end
+          POSTKS
+
+          # ---- ISO verifier -----------------------------------------------------
+          cat > ci/verify-iso.sh << 'VERIFY'
+          #!/bin/bash
+          set -euo pipefail
+          ISO="$1"
+          MAX_PKGS="${MAX_PACKAGES:-2000}"
+          mkdir -p /mnt/iso /mnt/sq /mnt/root
+          trap 'umount /mnt/root /mnt/sq /mnt/iso 2>/dev/null || true' EXIT
+          mount -o loop,ro "$ISO" /mnt/iso
+          mount -o loop,ro /mnt/iso/LiveOS/squashfs.img /mnt/sq
+          if [ -f /mnt/sq/LiveOS/rootfs.img ]; then
+            mount -o loop,ro /mnt/sq/LiveOS/rootfs.img /mnt/root; R=/mnt/root
+          else
+            R=/mnt/sq
+          fi
+
+          fail=0
+          err() { echo "::error::$*"; fail=1; }
+          need() { [ -e "$R/$1" ] || err "missing: $1"; }
+
+          need usr/local/bin/galactic-studio
+          need usr/local/bin/galacticfetch
+          need usr/local/bin/galactic-grub-sync
+          need etc/grub.d/09_galactic_theme
+          need etc/galactic-release
+          need etc/skel/.config/kwinrc
+          need usr/share/kwin/scripts/krohnkite/metadata.json
+          need usr/share/galacticos/grub-theme/theme-night.txt
+          need etc/systemd/system/timers.target.wants/galactic-grub-sync.timer
+          [ -n "$(find "$R/usr" -ipath '*kwin*' -iname '*cube*' 2>/dev/null | head -n1)" ]             || err "Cube effect (kdeplasma-addons) not found in image"
+          rpm --root "$R" -q qt6-qtquick3d >/dev/null 2>&1 || err "qt6-qtquick3d missing (Cube needs it)"
+
+          grep -q '^SELINUX=enforcing' "$R/etc/selinux/config" || err "SELinux not enforcing"
+          need etc/systemd/system/multi-user.target.wants/firewalld.service
+          need etc/systemd/system/multi-user.target.wants/NetworkManager.service
+          [ ! -e "$R/etc/systemd/system/multi-user.target.wants/sshd.service" ] || err "sshd is enabled"
+          awk -F: '$1=="root" && $2=="" {exit 1}' "$R/etc/shadow" || err "root has an empty password"
+          grep -q 'GalacticOS' "$R/etc/os-release" || err "os-release not branded"
+
+          for p in gcc gcc-c++ cmake nodejs npm kwin-devel qt6-qtbase-devel python3-pillow                    libreoffice-core akonadi-server kmail; do
+            if rpm --root "$R" -q "$p" >/dev/null 2>&1; then err "forbidden package present: $p"; fi
+          done
+          [ ! -e "$R/tmp/galactic-assets" ] || err "build leftovers in /tmp"
+          N=$(rpm --root "$R" -qa | wc -l)
+          echo "Installed packages: $N (budget $MAX_PKGS)"
+          [ "$N" -le "$MAX_PKGS" ] || err "package count $N exceeds budget $MAX_PKGS"
+          echo "ISO size: $(stat -c %s "$ISO") bytes"
+
+          [ "$fail" -eq 0 ]
+          VERIFY
+
+          # ---- container build driver -------------------------------------------
+          cat > ci/build.sh << 'BUILD'
+          #!/bin/bash
+          export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          set -euo pipefail
+          for i in 0 1 2 3 4 5 6 7; do mknod -m 660 /dev/loop$i b 7 $i 2>/dev/null || true; done
+          dnf install -y livecd-tools pykickstart git squashfs-tools rpm
+
+          ksflatten -c galacticos.ks -o ci/flat.ks
+          python3 ci/make_ks.py ci/flat.ks clean.ks
+          sed -e "s/@VERSION@/${VERSION}/g" -e "s/@RELEASEVER@/${RELEASEVER}/g" ci/post.ks >> clean.ks
+
+          repo_url() {
+            set +o pipefail
+            dnf repoquery --repoid="$1" --location $2 2>/dev/null               | grep -m1 '^https://' | sed 's|/Packages/.*||'
+          }
+          DL=https://dl.fedoraproject.org/pub/fedora/linux
+          U_FEDORA="$(repo_url fedora filesystem)"
+          U_UPDATES="$(repo_url updates '')"
+          : "${U_FEDORA:=${DL}/releases/${RELEASEVER}/Everything/x86_64/os}"
+          : "${U_UPDATES:=${DL}/updates/${RELEASEVER}/Everything/x86_64}"
+          sed -i "1i repo --name=updates --baseurl=${U_UPDATES}" clean.ks
+          sed -i "1i repo --name=fedora --baseurl=${U_FEDORA}" clean.ks
+
+          ksvalidator clean.ks
+
+          mkdir -p out
+          livecd-creator --verbose --releasever="${RELEASEVER}" --config=clean.ks             --fslabel="GalacticOS-${VERSION}" --cache=/var/cache/live --tmpdir=/var/tmp
+          mv "GalacticOS-${VERSION}.iso" out/
+          bash ci/verify-iso.sh "out/GalacticOS-${VERSION}.iso"
+          (cd out && sha256sum "GalacticOS-${VERSION}.iso" > "GalacticOS-${VERSION}.iso.sha256")
+          BUILD
+
+      - name: Build and verify ISO (Fedora 44 container)
+        run: |
+          set -euo pipefail
+          docker run --rm --privileged             -e PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"             -e VERSION -e RELEASEVER -e MAX_PACKAGES             -v "$PWD:/b" -w /b fedora:44 bash ci/build.sh
+
+      - name: Upload ISO and SHA256 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GalacticOS-${{ env.VERSION }}-ISO
+          path: out/*
+          retention-days: 7
+          compression-level: 0
+
+  # ---------------------------------------------------------------------------
+  smoke-test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Download ISO
+        uses: actions/download-artifact@v4
+        with:
+          name: GalacticOS-${{ env.VERSION }}-ISO
+          path: out
+
+      - name: Verify checksum
+        run: cd out && sha256sum -c "GalacticOS-${VERSION}.iso.sha256"
+
+      - name: Install QEMU and xorriso
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 xorriso
+
+      - name: Boot test (headless QEMU, serial console)
+        run: |
+          set -euo pipefail
+          ISO="$PWD/out/GalacticOS-${VERSION}.iso"
+          LABEL="$(xorriso -indev "$ISO" -pvd_info 2>&1 | sed -n 's/^Volume Id *: *//p' | head -n1)"
+          mkdir -p x
+          if ! xorriso -osirrox on -indev "$ISO"                  -extract /isolinux/vmlinuz x/vmlinuz                  -extract /isolinux/initrd.img x/initrd.img; then
+            xorriso -indev "$ISO" -find / -maxdepth 2 || true
+            echo "::error::could not extract kernel/initrd from ISO"; exit 1
+          fi
+          ACCEL="-accel tcg -cpu max"
+          if [ -c /dev/kvm ]; then sudo chmod a+rw /dev/kvm; ACCEL="-enable-kvm -cpu host"; fi
+          qemu-system-x86_64 $ACCEL -m 4096 -smp 2 -nographic -no-reboot             -drive "file=$ISO,media=cdrom,readonly=on"             -kernel x/vmlinuz -initrd x/initrd.img             -append "root=live:CDLABEL=$LABEL rd.live.image console=ttyS0 systemd.unit=multi-user.target"             < /dev/null > boot.log 2>&1 &
+          QEMU_PID=$!
+          ok=0
+          for _ in $(seq 1 240); do
+            sleep 5
+            if grep -qE 'Reached target .*Multi-User System' boot.log; then ok=1; break; fi
+            if grep -qE 'Kernel panic|emergency mode|Dropped to a shell' boot.log; then break; fi
+            kill -0 "$QEMU_PID" 2>/dev/null || break
+          done
+          kill "$QEMU_PID" 2>/dev/null || true
+          if [ "$ok" != 1 ]; then
+            echo "::error::ISO did not reach multi-user.target"
+            tail -n 120 boot.log
+            exit 1
+          fi
+          echo "Boot test passed."
+
+      - name: Upload boot log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-log
+          path: boot.log
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, smoke-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download ISO
+        uses: actions/download-artifact@v4
+        with:
+          name: GalacticOS-${{ env.VERSION }}-ISO
+          path: out
+
+      - name: Prepare release assets (GitHub caps assets at 2 GiB)
+        run: |
+          set -euo pipefail
+          cd out
+          ISO="GalacticOS-${VERSION}.iso"
+          SIZE=$(stat -c %s "$ISO")
+          if [ "$SIZE" -ge 2147483648 ]; then
+            split -b 1900M -d "$ISO" "$ISO.part"
+            rm "$ISO"
+            sha256sum "$ISO".part* > "$ISO.parts.sha256"
+          fi
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'out/*'
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: GalacticOS ${{ env.VERSION }} (Nebula Pro)
+          files: out/*
+          body: |
+            GalacticOS ${{ env.VERSION }} (Fedora ${{ env.RELEASEVER }} base).
+
+            Verify your download:
+            - Checksum: `sha256sum -c GalacticOS-${{ env.VERSION }}.iso.sha256`
+            - Provenance: `gh attestation verify GalacticOS-${{ env.VERSION }}.iso --repo ${{ github.repository }}`
