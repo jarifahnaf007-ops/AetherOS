@@ -319,7 +319,7 @@ jobs:
           set -euo pipefail
           # AUR build scripts must never be run as root. Dependencies are
           # installed by makepkg through narrowly-scoped passwordless pacman.
-          pacman -S --noconfirm --needed pacman-contrib sudo
+          pacman -S --noconfirm --needed pacman-contrib sudo fakeroot debugedit
           useradd --create-home --shell /bin/bash aether-builder
           printf 'aether-builder ALL=(root) NOPASSWD: /usr/bin/pacman\n' > /etc/sudoers.d/aether-builder
           chmod 0440 /etc/sudoers.d/aether-builder
