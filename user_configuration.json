@@ -1,0 +1,21 @@
+{
+  "config_version": "2.8.0",
+  "locale_config": {
+    "kb_layout": "us",
+    "sys_lang": "en_US"
+  },
+  "timezone": "Europe/London",
+  "hostname": "aetheros",
+  "packages": [
+    "networkmanager",
+    "sudo",
+    "git"
+  ],
+  "services": [
+    "NetworkManager"
+  ],
+  "profile": {
+    "main": "Minimal"
+  },
+  "disk_config": null
+}
